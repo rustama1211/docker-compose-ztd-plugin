@@ -158,7 +158,7 @@ func (g *Generator) Generate(ctx context.Context, composeFiles []string, envFile
 			httpServers = append(httpServers, srv)
 		}
 
-		httpLB := types.HTTPLoadBalancer{Servers: httpServers}
+		httpLB := &types.HTTPLoadBalancer{Servers: httpServers}
 
 		if pph := labels["traefik.http.services."+serviceName+".loadbalancer.passhostheader"]; pph != "" {
 			b := pph == "true"
@@ -194,37 +194,17 @@ func (g *Generator) Generate(ctx context.Context, composeFiles []string, envFile
 
 		// ── TCP ────────────────────────────────────────────────────────────────
 
-		for _, tcpName := range tcpRouterNames(labels) {
-			tcpRule := labels["traefik.tcp.routers."+tcpName+".rule"]
-			tcpServiceName := labels["traefik.tcp.routers."+tcpName+".service"]
-			if tcpServiceName == "" {
-				tcpServiceName = tcpName
-			}
-			tcpPort := labels["traefik.tcp.services."+tcpServiceName+".loadbalancer.server.port"]
-			if tcpRule == "" || tcpPort == "" {
-				continue
-			}
-
-			tcpRouter := types.TCPRouter{
-				Rule:    tcpRule,
-				Service: tcpServiceName,
-			}
-			if eps := splitEntryPoints(labels["traefik.tcp.routers."+tcpName+".entrypoints"]); len(eps) > 0 {
-				tcpRouter.EntryPoints = eps
-			}
-			if mws := splitEntryPoints(labels["traefik.tcp.routers."+tcpName+".middlewares"]); len(mws) > 0 {
-				tcpRouter.Middlewares = mws
-			}
-			tcpRouter.TLS = extractTCPRouterTLS(labels, tcpName)
-			cfg.TCP.Routers[tcpName] = tcpRouter
+		for _, tcp := range collectTCPRouterMeta(labels) {
+			tcpServiceName := tcp.RouterService
+			cfg.TCP.Routers[tcp.RouterName] = newTCPRouter(tcp.Rule, tcpServiceName, tcp)
 
 			tcpServers := make([]types.TCPServer, 0, len(endpoints))
 			for _, endpoint := range endpoints {
 				tcpServers = append(tcpServers, types.TCPServer{
-					Address: endpoint + ":" + tcpPort,
+					Address: endpoint + ":" + tcp.BackendPort,
 				})
 			}
-			tcpLB := types.TCPLoadBalancer{Servers: tcpServers}
+			tcpLB := &types.TCPLoadBalancer{Servers: tcpServers}
 			if td := labels["traefik.tcp.services."+tcpServiceName+".loadbalancer.terminationdelay"]; td != "" {
 				if n, err := strconv.Atoi(td); err == nil {
 					tcpLB.TerminationDelay = n
@@ -273,15 +253,7 @@ func (g *Generator) Generate(ctx context.Context, composeFiles []string, envFile
 		len(cfg.UDP.Routers) == 0 && len(cfg.UDP.Services) == 0 {
 		return fmt.Errorf("generated Traefik configuration is empty")
 	}
-	if len(cfg.HTTP.Routers) == 0 && len(cfg.HTTP.Services) == 0 && len(cfg.HTTP.Middlewares) == 0 {
-		cfg.HTTP = nil
-	}
-	if len(cfg.TCP.Routers) == 0 && len(cfg.TCP.Services) == 0 {
-		cfg.TCP = nil
-	}
-	if len(cfg.UDP.Routers) == 0 && len(cfg.UDP.Services) == 0 {
-		cfg.UDP = nil
-	}
+	pruneEmptyDynamicConfigSections(&cfg)
 
 	data, err := configio.MarshalYAML(cfg)
 	if err != nil {
@@ -291,6 +263,21 @@ func (g *Generator) Generate(ctx context.Context, composeFiles []string, envFile
 		return err
 	}
 	return configio.WriteAtomic(outputPath, data, 0o644)
+}
+
+// pruneEmptyDynamicConfigSections drops http/tcp/udp sections that have
+// nothing in them so the written YAML stays minimal. Shared by the rolling
+// generator and the blue-green/canary writers.
+func pruneEmptyDynamicConfigSections(cfg *types.DynamicConfig) {
+	if cfg.HTTP != nil && len(cfg.HTTP.Routers) == 0 && len(cfg.HTTP.Services) == 0 && len(cfg.HTTP.Middlewares) == 0 {
+		cfg.HTTP = nil
+	}
+	if cfg.TCP != nil && len(cfg.TCP.Routers) == 0 && len(cfg.TCP.Services) == 0 {
+		cfg.TCP = nil
+	}
+	if cfg.UDP != nil && len(cfg.UDP.Routers) == 0 && len(cfg.UDP.Services) == 0 {
+		cfg.UDP = nil
+	}
 }
 
 func extractHealthCheck(labels map[string]string, serviceName string) *types.HealthChecks {
@@ -439,18 +426,22 @@ func extractHTTPRouterTLS(labels map[string]string, routerName string) *types.Ro
 }
 
 // extractTCPRouterTLS builds a TCPRouterTLS from traefik.tcp.routers.<name>.tls* labels.
-// Returns nil when no TLS labels are present.
+// Returns nil when no TLS labels are present, or when only a bare
+// `tls=<falsy>` label is set without any tls.* sub-labels.
 func extractTCPRouterTLS(labels map[string]string, routerName string) *types.TCPRouterTLS {
 	prefix := "traefik.tcp.routers." + routerName + ".tls"
-	hasTLS := false
+	hasSubLabels := false
 	for k := range labels {
-		if strings.HasPrefix(k, prefix) {
-			hasTLS = true
+		if strings.HasPrefix(k, prefix+".") {
+			hasSubLabels = true
 			break
 		}
 	}
-	if !hasTLS {
-		return nil
+	if !hasSubLabels {
+		v, ok := labels[prefix]
+		if !ok || !parseTLSLabel(v) {
+			return nil
+		}
 	}
 
 	tls := &types.TCPRouterTLS{}
@@ -516,24 +507,6 @@ func httpRouterNames(labels map[string]string) []string {
 	return names
 }
 
-func tcpRouterNames(labels map[string]string) []string {
-	set := map[string]struct{}{}
-	for key := range labels {
-		if strings.HasPrefix(key, "traefik.tcp.routers.") {
-			parts := strings.Split(key, ".")
-			if len(parts) >= 4 {
-				set[parts[3]] = struct{}{}
-			}
-		}
-	}
-	names := make([]string, 0, len(set))
-	for n := range set {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
-}
-
 func middlewareNames(labels map[string]string) []string {
 	set := map[string]struct{}{}
 	for key := range labels {
@@ -568,21 +541,6 @@ func udpRouterNames(labels map[string]string) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-func splitEntryPoints(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // parseLabelPath converts a dot-notation path string (with optional [n] array indices)

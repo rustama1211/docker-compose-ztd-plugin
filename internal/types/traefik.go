@@ -34,7 +34,8 @@ type TLSDomain struct {
 }
 
 type HTTPService struct {
-	LoadBalancer HTTPLoadBalancer `yaml:"loadBalancer,omitempty"`
+	LoadBalancer *HTTPLoadBalancer  `yaml:"loadBalancer,omitempty"`
+	Weighted     *HTTPWeightedRoute `yaml:"weighted,omitempty"`
 }
 
 type HTTPLoadBalancer struct {
@@ -61,6 +62,15 @@ type StickyCookie struct {
 	HTTPOnly *bool  `yaml:"httpOnly,omitempty"`
 	SameSite string `yaml:"sameSite,omitempty"`
 	MaxAge   int    `yaml:"maxAge,omitempty"`
+}
+
+type HTTPWeightedRoute struct {
+	Services []HTTPWeightedService `yaml:"services,omitempty"`
+}
+
+type HTTPWeightedService struct {
+	Name   string `yaml:"name,omitempty"`
+	Weight int    `yaml:"weight,omitempty"`
 }
 
 type HTTPServer struct {
@@ -102,7 +112,8 @@ type TCPRouterTLS struct {
 }
 
 type TCPService struct {
-	LoadBalancer TCPLoadBalancer `yaml:"loadBalancer,omitempty"`
+	LoadBalancer *TCPLoadBalancer  `yaml:"loadBalancer,omitempty"`
+	Weighted     *TCPWeightedRoute `yaml:"weighted,omitempty"`
 }
 
 type TCPLoadBalancer struct {
@@ -113,6 +124,15 @@ type TCPLoadBalancer struct {
 
 type ProxyProtocol struct {
 	Version int `yaml:"version,omitempty"`
+}
+
+type TCPWeightedRoute struct {
+	Services []TCPWeightedService `yaml:"services,omitempty"`
+}
+
+type TCPWeightedService struct {
+	Name   string `yaml:"name,omitempty"`
+	Weight int    `yaml:"weight,omitempty"`
 }
 
 type TCPServer struct {

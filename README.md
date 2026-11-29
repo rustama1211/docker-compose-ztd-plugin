@@ -1,84 +1,182 @@
 # `docker ztd`
 
-Zero-downtime rollout plugin for Docker Compose.
+Zero-downtime deployment orchestration plugin for Docker Compose with `rolling`, `blue-green`, and `canary` strategies.
 
-## Overview
+> [!IMPORTANT]
+> `docker ztd` requires a `traefik` service in your `docker-compose.yml`.
+> The plugin will not work without Traefik present in the Compose project.
 
 `docker ztd` updates a running Compose service without dropping traffic:
 
-- scale service to 2x replicas
-- wait for new containers to become ready
-- switch Traefik dynamic config to new container IDs
-- remove old containers after a drain wait
+- scales service to additional replicas
+- waits for new containers to become ready
+- switches Traefik dynamic config to new container IDs
+- removes old containers after a drain wait
 
-You can use either implementation:
+## Example Deployments (Recommended)
 
-- Bash implementation (legacy, simple setup for some environments)
-- Go implementation (new modular implementation)
+For complete, ready-to-run `helloworld` examples and deployment notes, see:
 
-## Installation
+[docker-compose-deployments-examples](https://github.com/ku9nov/docker-compose-deployments-examples#)
 
-### Bash implementation
+## Quick Start (Go Implementation, Recommended)
+
+The Go implementation is the recommended path for most users.
+
+### 1) Install
 
 ```bash
-curl -fsSL https://gist.githubusercontent.com/rustama1211/17c22c7a6f240d6b6702e413d4dbf5af/raw/32e71ebd81b59b383e5a2c355027b641ca9e1496/install-docker-ztd.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rustama1211/docker-compose-ztd-plugin/main/scripts/install-docker-ztd-go.sh | bash
 ```
 
-#### Bash dependencies
-
-You should have `jq` and `yq` installed on your server.
-
-When using the bash-based installation, you may need to create the Traefik folder manually depending on your Docker setup:
+Or build from source:
 
 ```bash
-mkdir -p traefik
-chown -R $(id -u):$(id -g) traefik
-chmod -R 755 traefik
-```
-
-### Go implementation
-
-There is no auto-install script for Go yet. Build and install manually:
-
-```bash
-go build -o docker-ztd-go ./cmd/docker-ztd
+go build -o docker-ztd ./cmd/docker-ztd
 mkdir -p ~/.docker/cli-plugins
-cp docker-ztd-go ~/.docker/cli-plugins/docker-ztd
+cp docker-ztd ~/.docker/cli-plugins/docker-ztd
 chmod +x ~/.docker/cli-plugins/docker-ztd
 ```
 
-Go implementation advantage: no runtime dependency on `jq` or `yq`.
+### 2) Run your first deployment
+
+```bash
+docker ztd -f docker-compose.yml up -d
+```
+
+### 3) Pick a strategy
+
+```bash
+# Rolling (default)
+docker ztd -f docker-compose.yml api
+
+# Blue-green
+docker ztd -f docker-compose.yml --strategy=blue-green --host-mode=green.example.com api
+docker ztd -f docker-compose.yml --strategy=blue-green api switch
+
+# Canary
+docker ztd -f docker-compose.yml --strategy=canary --weight=10 api
+docker ztd -f docker-compose.yml --strategy=canary --weight=70 api
+```
 
 ## Runtime Dependencies
 
 - Docker CLI
+- Traefik service in the same Compose project (`traefik`)
 - Compose support:
   - `docker compose` (preferred), or
   - `docker-compose` (fallback)
 
 ## Usage
 
-```bash
-docker ztd [OPTIONS] SERVICE
-```
-
-Examples:
+Always pass `-f docker-compose.yml` (or your custom compose file path).
 
 ```bash
-docker ztd -f docker-compose.yml <service-name>
-docker ztd -f docker-compose.yml up -d
+docker ztd -f docker-compose.yml [OPTIONS] SERVICE
+docker ztd -f docker-compose.yml [OPTIONS] SERVICE ACTION
+docker ztd auto-cleanup-run
 ```
 
-Options:
+## Strategy Examples
+
+### Rolling
+
+```bash
+docker ztd -f docker-compose.yml api
+```
+
+### Blue-green
+
+```bash
+docker ztd -f docker-compose.yml --strategy=blue-green --host-mode=green.example.com api
+docker ztd -f docker-compose.yml --strategy=blue-green api switch
+docker ztd -f docker-compose.yml --strategy=blue-green --auto-cleanup=10m api switch
+docker ztd -f docker-compose.yml --strategy=blue-green api cleanup
+```
+
+### Canary
+
+```bash
+docker ztd -f docker-compose.yml --strategy=canary --weight=10 api
+docker ztd -f docker-compose.yml --strategy=canary --weight=70 api
+docker ztd -f docker-compose.yml --strategy=canary api rollback
+docker ztd -f docker-compose.yml --strategy=canary --auto-cleanup=10m api rollback
+docker ztd -f docker-compose.yml --strategy=canary api cleanup
+```
+
+### Cleanup runner
+
+```bash
+docker ztd auto-cleanup-run
+```
+
+## Actions
+
+- `switch` (blue-green only): switch active traffic between blue and green
+- `rollback` (canary only): route `100%` traffic to old containers
+- `cleanup` (blue-green/canary): remove inactive containers and clear state
+- `auto-cleanup-run`: process overdue cleanup deadlines from state files
+
+## Options Reference
+
+### General
 
 - `-h, --help`
 - `-f, --file FILE`
+- `--env-file FILE`
 - `-t, --timeout N`
 - `-w, --wait N`
 - `--wait-after-healthy N`
-- `--env-file FILE`
-- `--proxy TYPE`
+- `--strategy TYPE` (`rolling` default, `blue-green`, `canary`)
+- `--proxy TYPE` (`traefik` default, `nginx-proxy`)
 - `--traefik-conf FILE`
+
+### Blue-green
+
+- `--host-mode VALUE` (route by host, HTTP Host / TCP HostSNI)
+- `--headers-mode HEADER=VALUE` (HTTP only, example: `X-Env=green`)
+- `--cookies-mode COOKIE=VALUE` (HTTP only, example: `env=green`)
+- `--ip-mode VALUE` (route by client IP CIDR, HTTP/TCP)
+- `--to COLOR` (`switch` action only, `blue|green`)
+
+### Canary
+
+- `--weight N` (default: `10`)
+
+### Action-specific
+
+- `--auto-cleanup DURATION` (`switch`/`rollback` actions only, example: `10m`)
+
+### Runtime analysis
+
+- `--analyze`
+- `--metrics-url URL`
+- `--analyze-window DURATION`
+- `--analyze-interval DURATION`
+- `--min-requests N`
+- `--max-5xx-ratio N`
+- `--max-4xx-ratio N` (`-1` disables)
+- `--max-mean-latency-ms N` (`-1` disables)
+
+## State Files
+
+State files are stored at:
+
+- `.ztd/state/<compose_project>--<service>.json`
+
+### Blue-green state
+
+- stores service, strategy, blue/green container IDs, active color, and optional cleanup deadline
+- overdue `cleanupAt` entries are processed as a safety net on CLI startup
+- overdue entries can also be processed by scheduler via `auto-cleanup-run`
+
+### Canary state
+
+- stores service, strategy, old/new container IDs, and current canary weight
+- `cleanup` is allowed only for terminal canary states:
+  - new=`100` -> remove old
+  - new=`0` -> remove new
+  - intermediate weights are rejected to preserve rollback safety
 
 ## Traefik Labels Supported
 
@@ -182,7 +280,95 @@ Dot-notation paths and `[n]` array indices are converted to nested config. Examp
 ### UDP Services
 - `traefik.udp.services.<name>.loadbalancer.server.port`
 
+### Label coverage per strategy
+
+- `rolling` (default) uses every label listed above.
+- `blue-green` and `canary` currently use a subset:
+  - HTTP: `traefik.http.routers.<service>.rule`, `traefik.http.services.<service>.loadbalancer.server.port`, and `healthCheck.*` (camelCase `healthCheck` only).
+  - TCP: all router labels (`rule`, `entrypoints`, `middlewares`, `service`, `tls`, `tls.passthrough`, `tls.certresolver`, `tls.options`, case-insensitive) and `loadbalancer.server.port`.
+  - Other HTTP router/service options (entrypoints, middlewares, TLS, sticky, strategy, ...) and TCP `terminationdelay`/`proxyprotocol` are not yet applied to the blue/green or canary services. Existing middlewares and UDP sections in the dynamic config are preserved.
+
+## Operations: Auto-cleanup Scheduler (Linux)
+
+`--auto-cleanup` writes cleanup deadlines into state files. To execute cleanup at those deadlines, run `docker ztd auto-cleanup-run` periodically.
+
+By default, project registry is stored at `~/.ztd/registry/projects.json` for the current OS user. You can override it with `ZTD_REGISTRY_PATH`.
+
+Auto-cleanup is user-scoped. If different users run `docker ztd` for different projects, each user needs their own scheduler.
+
+### Recommended: systemd timer
+
+Service unit (`/etc/systemd/system/ztd-auto-cleanup.service`):
+
+```ini
+[Unit]
+Description=Run docker ztd overdue auto-cleanup
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+User=deploy
+Environment=ZTD_REGISTRY_PATH=~/.ztd/registry/projects.json
+ExecStart=/usr/bin/docker ztd auto-cleanup-run
+```
+
+Timer unit (`/etc/systemd/system/ztd-auto-cleanup.timer`):
+
+```ini
+[Unit]
+Description=Schedule docker ztd overdue auto-cleanup
+
+[Timer]
+OnCalendar=*:0/1
+Persistent=true
+Unit=ztd-auto-cleanup.service
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now ztd-auto-cleanup.timer
+sudo systemctl status ztd-auto-cleanup.timer
+```
+
+Logs:
+
+```bash
+journalctl -u ztd-auto-cleanup.service -f
+```
+
+To avoid overlapping runs, the command uses a non-blocking file lock at `.ztd/state/.auto-cleanup.lock`.
+
+### Fallback: cron
+
+For hosts without systemd:
+
+```cron
+*/5 * * * * /usr/bin/docker ztd auto-cleanup-run >> /var/log/ztd-auto-cleanup.log 2>&1
+```
+
+## Legacy Bash Implementation (Minimal)
+
+Bash implementation is still available for legacy environments, but Go implementation is recommended for new setups.
+
+Install:
+
+```bash
+curl -fsSL https://gist.githubusercontent.com/rustama1211/17c22c7a6f240d6b6702e413d4dbf5af/raw/32e71ebd81b59b383e5a2c355027b641ca9e1496/install-docker-ztd.sh | bash
+```
+
+Dependencies:
+
+- `jq`
+- `yq`
+
 ## Notes
 
 - Avoid `container_name` and fixed host `ports` on services that need multi-replica rollout.
-- `nginx-proxy` mode remains not implemented.
+- `nginx-proxy` mode is not implemented yet.
+

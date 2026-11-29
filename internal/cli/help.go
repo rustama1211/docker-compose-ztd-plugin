@@ -6,7 +6,7 @@ func PluginMetadata() string {
 	return `{
   "SchemaVersion": "0.1.0",
   "Vendor": "Serhii Kuianov",
-  "Version": "v0.5",
+  "Version": "v0.6.0",
   "ShortDescription": "Docker plugin for docker-compose update with real zero time deployment."
 }
 `

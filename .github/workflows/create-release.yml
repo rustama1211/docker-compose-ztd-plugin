@@ -6,6 +6,11 @@ on:
         - main
     workflow_dispatch:
 
+# Creating a release and uploading assets needs write access; the repo's
+# default GITHUB_TOKEN permission is read-only.
+permissions:
+  contents: write
+
 jobs:
   create-release:
     if: |

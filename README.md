@@ -283,10 +283,14 @@ Dot-notation paths and `[n]` array indices are converted to nested config. Examp
 ### Label coverage per strategy
 
 - `rolling` (default) uses every label listed above.
-- `blue-green` and `canary` currently use a subset:
-  - HTTP: `traefik.http.routers.<service>.rule`, `traefik.http.services.<service>.loadbalancer.server.port`, and `healthCheck.*` (camelCase `healthCheck` only).
-  - TCP: all router labels (`rule`, `entrypoints`, `middlewares`, `service`, `tls`, `tls.passthrough`, `tls.certresolver`, `tls.options`, case-insensitive) and `loadbalancer.server.port`.
-  - Other HTTP router/service options (entrypoints, middlewares, TLS, sticky, strategy, ...) and TCP `terminationdelay`/`proxyprotocol` are not yet applied to the blue/green or canary services. Existing middlewares and UDP sections in the dynamic config are preserved.
+- `blue-green` and `canary` use every HTTP label listed above (case-insensitive), the same way as `rolling`:
+  - The service's load balancer options (`server.port`, `server.scheme`, `server.weight`, `strategy`, `serversTransport`, `passHostHeader`, `responseForwarding`, `healthCheck.*`, `sticky.cookie.*`) are applied to each side: `<service>-blue` / `<service>-green`, or `<service>_old` / `<service>_new`.
+  - Every HTTP router that targets the service, whatever its name, keeps its `entrypoints`, `middlewares`, `priority`, `ruleSyntax` and `tls.*` options. In blue-green it points to the active color. In canary it points to the weighted `<service>` service.
+  - Routers on the service that target something else (`.service=api@internal`, another service, ...) are written unchanged. Middlewares are written as in `rolling`.
+  - Blue-green QA routers are created for each production router: `<service>-qa-<mode>` for the router named after the service, `<service>-qa-<router>-<mode>` for the others. They inherit the router's entrypoints, middlewares, TLS and ruleSyntax (`Headers`/`HeadersRegexp` for `ruleSyntax=v2`), and their priority is set above the production router. Host-mode QA routers drop `tls.domains`, so the certificate is issued for the QA host.
+  - Canary with sticky cookie labels also puts a sticky cookie on the weighted service (`<name>_canary`, or Traefik's default name), so a client stays on the same version during the canary.
+  - If no HTTP router targets the service, a router ``Host(`<service>.local`)`` is created, as before.
+- TCP: all router labels (`rule`, `entrypoints`, `middlewares`, `service`, `tls`, `tls.passthrough`, `tls.certresolver`, `tls.options`) and `loadbalancer.server.port` are used by every strategy. TCP `terminationdelay`/`proxyprotocol` and UDP labels are applied by `rolling` only. Existing UDP sections in the dynamic config are preserved by `blue-green` and `canary`.
 
 ## Operations: Auto-cleanup Scheduler (Linux)
 

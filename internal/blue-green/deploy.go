@@ -17,7 +17,6 @@ import (
 	"github.com/ku9nov/docker-compose-ztd-plugin/internal/safeguard"
 	"github.com/ku9nov/docker-compose-ztd-plugin/internal/state"
 	"github.com/ku9nov/docker-compose-ztd-plugin/internal/traefik"
-	"github.com/ku9nov/docker-compose-ztd-plugin/internal/types"
 )
 
 type Options struct {
@@ -173,7 +172,7 @@ func (d *Deployer) deploy(ctx context.Context, opt Options) (err error) {
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, opt.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, opt.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
 	d.warnTCPIncompatibleQAModes(tcpRoutes, &state.QAModes{
 		Host:    opt.HostMode,
@@ -181,7 +180,6 @@ func (d *Deployer) deploy(ctx context.Context, opt Options) (err error) {
 		Cookies: opt.CookiesMode,
 		IP:      opt.IPMode,
 	})
-	hc := extractHealthCheck(labels, opt.Service)
 
 	currentState := state.DeploymentState{
 		Service:   opt.Service,
@@ -202,15 +200,13 @@ func (d *Deployer) deploy(ctx context.Context, opt Options) (err error) {
 	}
 
 	if err := traefik.ApplyBlueGreenConfig(opt.TraefikConfigFile, traefik.BlueGreenConfigInput{
-		Service:        opt.Service,
-		Active:         state.ColorBlue,
-		ProductionRule: productionRule,
-		Port:           port,
-		BlueIDs:        oldIDs,
-		GreenIDs:       newIDs,
-		TCPRouters:     tcpRoutes,
-		QA:             currentState.QA,
-		HealthCheck:    hc,
+		Service:    opt.Service,
+		Active:     state.ColorBlue,
+		HTTP:       httpRoutes,
+		BlueIDs:    oldIDs,
+		GreenIDs:   newIDs,
+		TCPRouters: tcpRoutes,
+		QA:         currentState.QA,
 	}); err != nil {
 		return err
 	}
@@ -234,50 +230,6 @@ func (d *Deployer) deploy(ctx context.Context, opt Options) (err error) {
 	guard.Disarm()
 	d.log.Infof("==> Blue-green deploy ready. Blue active, green waiting for switch.")
 	return nil
-}
-
-func productionRuleAndPort(labels map[string]string, service string) (string, string) {
-	rule := labels["traefik.http.routers."+service+".rule"]
-	if strings.TrimSpace(rule) == "" {
-		rule = fmt.Sprintf("Host(`%s.local`)", service)
-	}
-	port := labels["traefik.http.services."+service+".loadbalancer.server.port"]
-	if strings.TrimSpace(port) == "" {
-		port = "80"
-	}
-	return rule, port
-}
-
-func extractHealthCheck(labels map[string]string, serviceName string) *types.HealthChecks {
-	prefix := "traefik.http.services." + serviceName + ".loadbalancer.healthCheck."
-	hc := &types.HealthChecks{
-		Path:            labels[prefix+"path"],
-		Interval:        labels[prefix+"interval"],
-		Timeout:         labels[prefix+"timeout"],
-		Scheme:          labels[prefix+"scheme"],
-		Mode:            labels[prefix+"mode"],
-		Hostname:        labels[prefix+"hostname"],
-		Port:            labels[prefix+"port"],
-		FollowRedirects: labels[prefix+"followRedirects"],
-		Method:          labels[prefix+"method"],
-		Status:          labels[prefix+"status"],
-	}
-
-	headers := map[string]string{}
-	for k, v := range labels {
-		if strings.HasPrefix(k, prefix+"headers.") {
-			headers[strings.TrimPrefix(k, prefix+"headers.")] = v
-		}
-	}
-	if len(headers) > 0 {
-		hc.Headers = headers
-	}
-
-	if hc.Path == "" && hc.Interval == "" && hc.Timeout == "" && hc.Scheme == "" && hc.Mode == "" &&
-		hc.Hostname == "" && hc.Port == "" && hc.FollowRedirects == "" && hc.Method == "" && hc.Status == "" && len(hc.Headers) == 0 {
-		return nil
-	}
-	return hc
 }
 
 func (d *Deployer) waitHealthy(ctx context.Context, containerIDs []string, expected int, timeoutSec int) (bool, error) {

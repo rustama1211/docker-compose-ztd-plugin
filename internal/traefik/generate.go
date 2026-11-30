@@ -98,99 +98,16 @@ func (g *Generator) Generate(ctx context.Context, composeFiles []string, envFile
 		}
 		processedServices[serviceName] = struct{}{}
 
-		// ── HTTP Routers (generic) ─────────────────────────────────────────────
-		// Router names are discovered from label keys, so one compose service
-		// can declare multiple routers under arbitrary names (e.g. "catchall"),
-		// not just a router matching the compose service name.
+		// ── HTTP routers, service and middlewares ─────────────────────────────
 
-		for _, rtrName := range httpRouterNames(labels) {
-			routerRule := labels["traefik.http.routers."+rtrName+".rule"]
-			if routerRule == "" {
-				continue
-			}
-			routerSvc := labels["traefik.http.routers."+rtrName+".service"]
-			if routerSvc == "" {
-				routerSvc = serviceName
-			}
-			router := types.HTTPRouter{
-				Rule:    routerRule,
-				Service: routerSvc,
-			}
-			if eps := splitEntryPoints(labels["traefik.http.routers."+rtrName+".entrypoints"]); len(eps) > 0 {
-				router.EntryPoints = eps
-			}
-			if mws := splitEntryPoints(labels["traefik.http.routers."+rtrName+".middlewares"]); len(mws) > 0 {
-				router.Middlewares = mws
-			}
-			if pri := labels["traefik.http.routers."+rtrName+".priority"]; pri != "" {
-				if n, err := strconv.Atoi(pri); err == nil {
-					router.Priority = n
-				}
-			}
-			if rs := labels["traefik.http.routers."+rtrName+".rulesyntax"]; rs != "" {
-				router.RuleSyntax = rs
-			}
-			router.TLS = extractHTTPRouterTLS(labels, rtrName)
-			cfg.HTTP.Routers[rtrName] = router
+		httpRoutes := extractHTTPRoutes(labels, serviceName)
+		for name, router := range httpRoutes.Routers {
+			cfg.HTTP.Routers[name] = router
 		}
-
-		// ── HTTP Service ───────────────────────────────────────────────────────
-
-		httpPort := labels["traefik.http.services."+serviceName+".loadbalancer.server.port"]
-		if httpPort == "" {
-			httpPort = "80"
+		cfg.HTTP.Services[serviceName] = types.HTTPService{
+			LoadBalancer: httpRoutes.Service.loadBalancer(endpoints),
 		}
-		httpScheme := labels["traefik.http.services."+serviceName+".loadbalancer.server.scheme"]
-		if httpScheme == "" {
-			httpScheme = "http"
-		}
-
-		httpWeightStr := labels["traefik.http.services."+serviceName+".loadbalancer.server.weight"]
-
-		httpServers := make([]types.HTTPServer, 0, len(endpoints))
-		for _, endpoint := range endpoints {
-			srv := types.HTTPServer{URL: httpScheme + "://" + endpoint + ":" + httpPort}
-			if httpWeightStr != "" {
-				if n, err := strconv.Atoi(httpWeightStr); err == nil {
-					srv.Weight = &n
-				}
-			}
-			httpServers = append(httpServers, srv)
-		}
-
-		httpLB := &types.HTTPLoadBalancer{Servers: httpServers}
-
-		if pph := labels["traefik.http.services."+serviceName+".loadbalancer.passhostheader"]; pph != "" {
-			b := pph == "true"
-			httpLB.PassHostHeader = &b
-		}
-		if fi := labels["traefik.http.services."+serviceName+".loadbalancer.responseforwarding.flushinterval"]; fi != "" {
-			httpLB.ResponseForwarding = &types.ResponseForwarding{FlushInterval: fi}
-		}
-
-		httpService := types.HTTPService{LoadBalancer: httpLB}
-		if hc := extractHealthCheck(labels, serviceName); hc != nil {
-			httpService.LoadBalancer.HealthCheck = hc
-		}
-		if sticky := extractSticky(labels, serviceName); sticky != nil {
-			httpService.LoadBalancer.Sticky = sticky
-		}
-		if strategy := labels["traefik.http.services."+serviceName+".loadbalancer.strategy"]; strategy != "" {
-			httpService.LoadBalancer.Strategy = strategy
-		}
-		if st := labels["traefik.http.services."+serviceName+".loadbalancer.serverstransport"]; st != "" {
-			httpService.LoadBalancer.ServersTransport = st
-		}
-		cfg.HTTP.Services[serviceName] = httpService
-
-		// ── HTTP Middlewares (generic) ─────────────────────────────────────────
-
-		for mwName, mwConfig := range extractMiddlewares(labels) {
-			if cfg.HTTP.Middlewares == nil {
-				cfg.HTTP.Middlewares = map[string]map[string]interface{}{}
-			}
-			cfg.HTTP.Middlewares[mwName] = mwConfig
-		}
+		mergeHTTPMiddlewares(cfg.HTTP, httpRoutes.Middlewares)
 
 		// ── TCP ────────────────────────────────────────────────────────────────
 

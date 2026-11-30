@@ -15,7 +15,6 @@ import (
 	"github.com/ku9nov/docker-compose-ztd-plugin/internal/safeguard"
 	"github.com/ku9nov/docker-compose-ztd-plugin/internal/state"
 	"github.com/ku9nov/docker-compose-ztd-plugin/internal/traefik"
-	"github.com/ku9nov/docker-compose-ztd-plugin/internal/types"
 	"github.com/sirupsen/logrus"
 )
 
@@ -159,9 +158,8 @@ func (d *Deployer) deploy(ctx context.Context, opt Options) (err error) {
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, opt.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, opt.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
-	hc := extractHealthCheck(labels, opt.Service)
 
 	currentState := state.DeploymentState{
 		Service:   opt.Service,
@@ -175,14 +173,12 @@ func (d *Deployer) deploy(ctx context.Context, opt Options) (err error) {
 		return err
 	}
 	if err := traefik.ApplyCanaryConfig(opt.TraefikConfigFile, traefik.CanaryConfigInput{
-		Service:        opt.Service,
-		ProductionRule: productionRule,
-		Port:           port,
-		OldIDs:         oldIDs,
-		NewIDs:         newIDs,
-		NewWeight:      opt.Weight,
-		TCPRouters:     tcpRoutes,
-		HealthCheck:    hc,
+		Service:    opt.Service,
+		HTTP:       httpRoutes,
+		OldIDs:     oldIDs,
+		NewIDs:     newIDs,
+		NewWeight:  opt.Weight,
+		TCPRouters: tcpRoutes,
 	}); err != nil {
 		return err
 	}
@@ -221,19 +217,16 @@ func (d *Deployer) deployFromExistingState(ctx context.Context, opt Options, pro
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, st.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, st.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
-	hc := extractHealthCheck(labels, st.Service)
 
 	if err := traefik.ApplyCanaryConfig(opt.TraefikConfigFile, traefik.CanaryConfigInput{
-		Service:        st.Service,
-		ProductionRule: productionRule,
-		Port:           port,
-		OldIDs:         st.Old,
-		NewIDs:         st.New,
-		NewWeight:      opt.Weight,
-		TCPRouters:     tcpRoutes,
-		HealthCheck:    hc,
+		Service:    st.Service,
+		HTTP:       httpRoutes,
+		OldIDs:     st.Old,
+		NewIDs:     st.New,
+		NewWeight:  opt.Weight,
+		TCPRouters: tcpRoutes,
 	}); err != nil {
 		return err
 	}
@@ -263,19 +256,16 @@ func (d *Deployer) rollback(ctx context.Context, opt Options) error {
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, st.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, st.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
-	hc := extractHealthCheck(labels, st.Service)
 
 	if err := traefik.ApplyCanaryConfig(opt.TraefikConfigFile, traefik.CanaryConfigInput{
-		Service:        st.Service,
-		ProductionRule: productionRule,
-		Port:           port,
-		OldIDs:         st.Old,
-		NewIDs:         st.New,
-		NewWeight:      0,
-		TCPRouters:     tcpRoutes,
-		HealthCheck:    hc,
+		Service:    st.Service,
+		HTTP:       httpRoutes,
+		OldIDs:     st.Old,
+		NewIDs:     st.New,
+		NewWeight:  0,
+		TCPRouters: tcpRoutes,
 	}); err != nil {
 		return err
 	}
@@ -340,9 +330,8 @@ func (d *Deployer) CleanupProjectState(ctx context.Context, project string, st s
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, st.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, st.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
-	hc := extractHealthCheck(labels, st.Service)
 
 	var oldIDs []string
 	var newIDs []string
@@ -353,14 +342,12 @@ func (d *Deployer) CleanupProjectState(ctx context.Context, project string, st s
 	}
 
 	if err := traefik.ApplyCanaryConfig(traefikConfigFile, traefik.CanaryConfigInput{
-		Service:        st.Service,
-		ProductionRule: productionRule,
-		Port:           port,
-		OldIDs:         oldIDs,
-		NewIDs:         newIDs,
-		NewWeight:      weight,
-		TCPRouters:     tcpRoutes,
-		HealthCheck:    hc,
+		Service:    st.Service,
+		HTTP:       httpRoutes,
+		OldIDs:     oldIDs,
+		NewIDs:     newIDs,
+		NewWeight:  weight,
+		TCPRouters: tcpRoutes,
 	}); err != nil {
 		return fmt.Errorf("failed to update traefik config after cleanup: %w", err)
 	}
@@ -431,50 +418,6 @@ func (d *Deployer) labelsFromCandidates(ctx context.Context, first []string, fal
 		}
 	}
 	return nil, fmt.Errorf("unable to read labels from canary containers")
-}
-
-func productionRuleAndPort(labels map[string]string, service string) (string, string) {
-	rule := labels["traefik.http.routers."+service+".rule"]
-	if strings.TrimSpace(rule) == "" {
-		rule = fmt.Sprintf("Host(`%s.local`)", service)
-	}
-	port := labels["traefik.http.services."+service+".loadbalancer.server.port"]
-	if strings.TrimSpace(port) == "" {
-		port = "80"
-	}
-	return rule, port
-}
-
-func extractHealthCheck(labels map[string]string, serviceName string) *types.HealthChecks {
-	prefix := "traefik.http.services." + serviceName + ".loadbalancer.healthCheck."
-	hc := &types.HealthChecks{
-		Path:            labels[prefix+"path"],
-		Interval:        labels[prefix+"interval"],
-		Timeout:         labels[prefix+"timeout"],
-		Scheme:          labels[prefix+"scheme"],
-		Mode:            labels[prefix+"mode"],
-		Hostname:        labels[prefix+"hostname"],
-		Port:            labels[prefix+"port"],
-		FollowRedirects: labels[prefix+"followRedirects"],
-		Method:          labels[prefix+"method"],
-		Status:          labels[prefix+"status"],
-	}
-
-	headers := map[string]string{}
-	for k, v := range labels {
-		if strings.HasPrefix(k, prefix+"headers.") {
-			headers[strings.TrimPrefix(k, prefix+"headers.")] = v
-		}
-	}
-	if len(headers) > 0 {
-		hc.Headers = headers
-	}
-
-	if hc.Path == "" && hc.Interval == "" && hc.Timeout == "" && hc.Scheme == "" && hc.Mode == "" &&
-		hc.Hostname == "" && hc.Port == "" && hc.FollowRedirects == "" && hc.Method == "" && hc.Status == "" && len(hc.Headers) == 0 {
-		return nil
-	}
-	return hc
 }
 
 func (d *Deployer) waitHealthy(ctx context.Context, containerIDs []string, expected int, timeoutSec int) (bool, error) {

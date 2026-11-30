@@ -15,8 +15,10 @@ import (
 const qaRouterPriority = 100
 
 type BlueGreenConfigInput struct {
-	Service        string
-	Active         string
+	Service string
+	Active  string
+	// ProductionRule, Port and HealthCheck describe a single HTTP router and
+	// are used only when HTTP is nil.
 	ProductionRule string
 	Port           string
 	BlueIDs        []string
@@ -24,6 +26,8 @@ type BlueGreenConfigInput struct {
 	TCPRouters     []TCPRouteInput
 	QA             *state.QAModes
 	HealthCheck    *types.HealthChecks
+	// HTTP is the full HTTP routing parsed from labels (see ExtractHTTPRoutes).
+	HTTP *HTTPRouteInput
 }
 
 func ApplyBlueGreenConfig(path string, input BlueGreenConfigInput) error {
@@ -33,12 +37,10 @@ func ApplyBlueGreenConfig(path string, input BlueGreenConfigInput) error {
 	if input.Active != state.ColorBlue && input.Active != state.ColorGreen {
 		return fmt.Errorf("active color must be blue or green")
 	}
-	if strings.TrimSpace(input.ProductionRule) == "" {
+	if input.HTTP == nil && strings.TrimSpace(input.ProductionRule) == "" {
 		return fmt.Errorf("production rule is required")
 	}
-	if strings.TrimSpace(input.Port) == "" {
-		input.Port = "80"
-	}
+	httpRoutes := resolveHTTPRoutes(input.HTTP, input.Service, input.ProductionRule, input.Port, input.HealthCheck)
 
 	cfg, err := readDynamicConfig(path)
 	if err != nil {
@@ -50,24 +52,32 @@ func ApplyBlueGreenConfig(path string, input BlueGreenConfigInput) error {
 	blueService := serviceColorName(input.Service, state.ColorBlue)
 	greenService := serviceColorName(input.Service, state.ColorGreen)
 
-	setOrDeleteHTTPService(cfg.HTTP.Services, blueService, input.BlueIDs, input.Port, input.HealthCheck)
-	setOrDeleteHTTPService(cfg.HTTP.Services, greenService, input.GreenIDs, input.Port, input.HealthCheck)
+	// Production and QA routers written by earlier runs target the blue/green
+	// services. Drop them first so renamed or removed routers and QA modes
+	// do not linger; the current set is written below.
+	deleteHTTPRoutersTargeting(cfg.HTTP.Routers, blueService, greenService)
+
+	setOrDeleteHTTPService(cfg.HTTP.Services, blueService, input.BlueIDs, httpRoutes.Service)
+	setOrDeleteHTTPService(cfg.HTTP.Services, greenService, input.GreenIDs, httpRoutes.Service)
 	delete(cfg.HTTP.Services, input.Service)
 
 	activeService := blueService
 	if input.Active == state.ColorGreen {
 		activeService = greenService
 	}
-	cfg.HTTP.Routers[input.Service] = types.HTTPRouter{
-		Rule:    input.ProductionRule,
-		Service: activeService,
+	for _, name := range httpRoutes.routerNames() {
+		router := httpRoutes.Routers[name]
+		if router.Service != input.Service {
+			// Router declared on this compose service but pointing elsewhere
+			// (another service, api@internal, ...): write it unchanged.
+			cfg.HTTP.Routers[name] = router
+			continue
+		}
+		setHTTPQARouters(cfg.HTTP.Routers, input.Service, name, router, greenService, input.QA)
+		router.Service = activeService
+		cfg.HTTP.Routers[name] = router
 	}
-
-	greenRuleSource := input.ProductionRule
-	setOrDeleteQARouter(cfg.HTTP.Routers, qaRouterName(input.Service, "host"), hostModeRule(input.QA), greenService)
-	setOrDeleteQARouter(cfg.HTTP.Routers, qaRouterName(input.Service, "headers"), appendRule(greenRuleSource, headerModeExpr(input.QA)), greenService)
-	setOrDeleteQARouter(cfg.HTTP.Routers, qaRouterName(input.Service, "cookies"), appendRule(greenRuleSource, cookieModeExpr(input.QA)), greenService)
-	setOrDeleteQARouter(cfg.HTTP.Routers, qaRouterName(input.Service, "ip"), appendRule(greenRuleSource, ipModeExpr(input.QA)), greenService)
+	mergeHTTPMiddlewares(cfg.HTTP, httpRoutes.Middlewares)
 
 	for _, tcp := range input.TCPRouters {
 		baseName := strings.TrimSpace(tcp.BackendBaseName)
@@ -160,29 +170,19 @@ func ensureTCPConfig(cfg *types.DynamicConfig) {
 	}
 }
 
-func setOrDeleteHTTPService(services map[string]types.HTTPService, name string, ids []string, port string, hc *types.HealthChecks) {
+func setOrDeleteHTTPService(services map[string]types.HTTPService, name string, ids []string, tpl HTTPServiceTemplate) {
 	if len(ids) == 0 {
 		delete(services, name)
 		return
 	}
-	servers := make([]types.HTTPServer, 0, len(ids))
+	endpoints := make([]string, 0, len(ids))
 	for _, id := range ids {
-		servers = append(servers, types.HTTPServer{
-			URL: "http://" + shortID(id) + ":" + port,
-		})
+		endpoints = append(endpoints, shortID(id))
 	}
-	svc := types.HTTPService{
-		LoadBalancer: &types.HTTPLoadBalancer{
-			Servers: servers,
-		},
-	}
-	if hc != nil {
-		svc.LoadBalancer.HealthCheck = hc
-	}
-	services[name] = svc
+	services[name] = types.HTTPService{LoadBalancer: tpl.loadBalancer(endpoints)}
 }
 
-func setOrDeleteWeightedHTTPService(services map[string]types.HTTPService, name string, weighted []types.HTTPWeightedService) {
+func setOrDeleteWeightedHTTPService(services map[string]types.HTTPService, name string, weighted []types.HTTPWeightedService, sticky *types.Sticky) {
 	if len(weighted) == 0 {
 		delete(services, name)
 		return
@@ -190,7 +190,19 @@ func setOrDeleteWeightedHTTPService(services map[string]types.HTTPService, name 
 	services[name] = types.HTTPService{
 		Weighted: &types.HTTPWeightedRoute{
 			Services: weighted,
+			Sticky:   sticky,
 		},
+	}
+}
+
+func deleteHTTPRoutersTargeting(routers map[string]types.HTTPRouter, services ...string) {
+	for name, router := range routers {
+		for _, svc := range services {
+			if router.Service == svc {
+				delete(routers, name)
+				break
+			}
+		}
 	}
 }
 
@@ -224,16 +236,58 @@ func setOrDeleteWeightedTCPService(services map[string]types.TCPService, name st
 	}
 }
 
-func setOrDeleteQARouter(routers map[string]types.HTTPRouter, name string, rule string, service string) {
-	if strings.TrimSpace(rule) == "" {
-		delete(routers, name)
-		return
+// setHTTPQARouters writes one QA router per enabled QA mode for the
+// production router src, sending matching requests to target (green).
+// QA routers inherit entrypoints, middlewares, TLS and ruleSyntax from src.
+func setHTTPQARouters(routers map[string]types.HTTPRouter, service string, routerName string, src types.HTTPRouter, target string, qa *state.QAModes) {
+	modes := []struct {
+		mode string
+		rule string
+	}{
+		{"host", hostModeRule(qa)},
+		{"headers", appendRule(src.Rule, headerModeExpr(qa, src.RuleSyntax))},
+		{"cookies", appendRule(src.Rule, cookieModeExpr(qa, src.RuleSyntax))},
+		{"ip", appendRule(src.Rule, ipModeExpr(qa))},
 	}
-	routers[name] = types.HTTPRouter{
-		Rule:     rule,
-		Service:  service,
-		Priority: qaRouterPriority,
+	for _, m := range modes {
+		name := httpQARouterName(service, routerName, m.mode)
+		if strings.TrimSpace(m.rule) == "" {
+			delete(routers, name)
+			continue
+		}
+		routers[name] = qaRouterFrom(src, m.rule, target, m.mode == "host")
 	}
+}
+
+func qaRouterFrom(src types.HTTPRouter, rule string, service string, hostMode bool) types.HTTPRouter {
+	router := src
+	router.Rule = rule
+	router.Service = service
+	router.Priority = qaPriority(src)
+	if src.TLS != nil {
+		tls := *src.TLS
+		if hostMode {
+			// The QA host differs from production, so the production
+			// certificate domains do not apply; let Traefik derive them
+			// from the rule.
+			tls.Domains = nil
+		}
+		router.TLS = &tls
+	}
+	return router
+}
+
+// qaPriority keeps a QA router ahead of the production router it is derived
+// from. Traefik ranks routers by priority, which defaults to the rule length.
+func qaPriority(src types.HTTPRouter) int {
+	p := src.Priority
+	if p == 0 {
+		p = len(src.Rule)
+	}
+	if p >= qaRouterPriority {
+		return p + 1
+	}
+	return qaRouterPriority
 }
 
 func setOrDeleteTCPQARouter(routers map[string]types.TCPRouter, name string, rule string, service string, route TCPRouteInput) {
@@ -250,6 +304,15 @@ func serviceColorName(service string, color string) string {
 
 func qaRouterName(service string, mode string) string {
 	return service + "-qa-" + mode
+}
+
+// httpQARouterName keeps the original `<service>-qa-<mode>` name for the
+// router named after the service and adds the router name for the others.
+func httpQARouterName(service string, router string, mode string) string {
+	if router == service {
+		return qaRouterName(service, mode)
+	}
+	return service + "-qa-" + router + "-" + mode
 }
 
 func tcpQARouterName(service string, tcpRouter string, mode string) string {
@@ -281,7 +344,9 @@ func tcpHostModeRule(qa *state.QAModes) string {
 	return fmt.Sprintf("HostSNI(`%s`)", value)
 }
 
-func headerModeExpr(qa *state.QAModes) string {
+// headerModeExpr and cookieModeExpr use the v3 matcher names unless the
+// router opts into ruleSyntax v2, where they are Headers / HeadersRegexp.
+func headerModeExpr(qa *state.QAModes, ruleSyntax string) string {
 	if qa == nil || strings.TrimSpace(qa.Headers) == "" {
 		return ""
 	}
@@ -294,10 +359,14 @@ func headerModeExpr(qa *state.QAModes) string {
 	if name == "" || value == "" {
 		return ""
 	}
-	return fmt.Sprintf("Header(`%s`, `%s`)", name, value)
+	fn := "Header"
+	if ruleSyntax == "v2" {
+		fn = "Headers"
+	}
+	return fmt.Sprintf("%s(`%s`, `%s`)", fn, name, value)
 }
 
-func cookieModeExpr(qa *state.QAModes) string {
+func cookieModeExpr(qa *state.QAModes, ruleSyntax string) string {
 	if qa == nil || strings.TrimSpace(qa.Cookies) == "" {
 		return ""
 	}
@@ -311,7 +380,11 @@ func cookieModeExpr(qa *state.QAModes) string {
 		return ""
 	}
 	needle := regexp.QuoteMeta(name + "=" + value)
-	return fmt.Sprintf("HeaderRegexp(`Cookie`, `(^|;\\s*)%s(;|$)`)", needle)
+	fn := "HeaderRegexp"
+	if ruleSyntax == "v2" {
+		fn = "HeadersRegexp"
+	}
+	return fmt.Sprintf("%s(`Cookie`, `(^|;\\s*)%s(;|$)`)", fn, needle)
 }
 
 func ipModeExpr(qa *state.QAModes) string {
@@ -344,6 +417,12 @@ func appendRule(base string, expr string) string {
 	}
 	if expr == "" {
 		return ""
+	}
+	if strings.Contains(base, "||") {
+		// && binds tighter than ||; without parentheses the QA condition
+		// would apply to the last alternative only and route production
+		// traffic matching the others to green.
+		base = "(" + base + ")"
 	}
 	return base + " && " + expr
 }

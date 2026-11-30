@@ -44,9 +44,8 @@ func (d *Deployer) CleanupProjectState(ctx context.Context, project string, st s
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, st.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, st.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
-	hc := extractHealthCheck(labels, st.Service)
 
 	activeBlue := st.Blue
 	activeGreen := st.Green
@@ -57,15 +56,13 @@ func (d *Deployer) CleanupProjectState(ctx context.Context, project string, st s
 	}
 
 	if err := traefik.ApplyBlueGreenConfig(traefikConfigFile, traefik.BlueGreenConfigInput{
-		Service:        st.Service,
-		Active:         st.Active,
-		ProductionRule: productionRule,
-		Port:           port,
-		BlueIDs:        activeBlue,
-		GreenIDs:       activeGreen,
-		TCPRouters:     tcpRoutes,
-		QA:             nil,
-		HealthCheck:    hc,
+		Service:    st.Service,
+		Active:     st.Active,
+		HTTP:       httpRoutes,
+		BlueIDs:    activeBlue,
+		GreenIDs:   activeGreen,
+		TCPRouters: tcpRoutes,
+		QA:         nil,
 	}); err != nil {
 		return fmt.Errorf("failed to update traefik config after cleanup: %w", err)
 	}

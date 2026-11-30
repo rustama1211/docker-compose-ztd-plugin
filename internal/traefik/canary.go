@@ -11,7 +11,9 @@ import (
 )
 
 type CanaryConfigInput struct {
-	Service        string
+	Service string
+	// ProductionRule, Port and HealthCheck describe a single HTTP router and
+	// are used only when HTTP is nil.
 	ProductionRule string
 	Port           string
 	OldIDs         []string
@@ -19,20 +21,19 @@ type CanaryConfigInput struct {
 	NewWeight      int
 	TCPRouters     []TCPRouteInput
 	HealthCheck    *types.HealthChecks
+	// HTTP is the full HTTP routing parsed from labels (see ExtractHTTPRoutes).
+	HTTP *HTTPRouteInput
 }
 
 func ApplyCanaryConfig(path string, input CanaryConfigInput) error {
 	if strings.TrimSpace(input.Service) == "" {
 		return fmt.Errorf("service is required")
 	}
-	if strings.TrimSpace(input.ProductionRule) == "" {
+	if input.HTTP == nil && strings.TrimSpace(input.ProductionRule) == "" {
 		return fmt.Errorf("production rule is required")
 	}
 	if input.NewWeight < 0 || input.NewWeight > 100 {
 		return fmt.Errorf("new weight must be between 0 and 100")
-	}
-	if strings.TrimSpace(input.Port) == "" {
-		input.Port = "80"
 	}
 
 	oldWeight := 100 - input.NewWeight
@@ -42,6 +43,8 @@ func ApplyCanaryConfig(path string, input CanaryConfigInput) error {
 	if input.NewWeight > 0 && len(input.NewIDs) == 0 {
 		return fmt.Errorf("new containers are required when new weight is %d", input.NewWeight)
 	}
+
+	httpRoutes := resolveHTTPRoutes(input.HTTP, input.Service, input.ProductionRule, input.Port, input.HealthCheck)
 
 	cfg, err := readDynamicConfig(path)
 	if err != nil {
@@ -53,8 +56,8 @@ func ApplyCanaryConfig(path string, input CanaryConfigInput) error {
 	oldService := canaryServiceName(input.Service, "old")
 	newService := canaryServiceName(input.Service, "new")
 
-	setOrDeleteHTTPService(cfg.HTTP.Services, oldService, input.OldIDs, input.Port, input.HealthCheck)
-	setOrDeleteHTTPService(cfg.HTTP.Services, newService, input.NewIDs, input.Port, input.HealthCheck)
+	setOrDeleteHTTPService(cfg.HTTP.Services, oldService, input.OldIDs, httpRoutes.Service)
+	setOrDeleteHTTPService(cfg.HTTP.Services, newService, input.NewIDs, httpRoutes.Service)
 
 	weighted := make([]types.HTTPWeightedService, 0, 2)
 	if oldWeight > 0 {
@@ -73,11 +76,13 @@ func ApplyCanaryConfig(path string, input CanaryConfigInput) error {
 		return fmt.Errorf("both old and new weights are zero")
 	}
 
-	setOrDeleteWeightedHTTPService(cfg.HTTP.Services, input.Service, weighted)
-	cfg.HTTP.Routers[input.Service] = types.HTTPRouter{
-		Rule:    input.ProductionRule,
-		Service: input.Service,
+	setOrDeleteWeightedHTTPService(cfg.HTTP.Services, input.Service, weighted, canaryWeightedSticky(httpRoutes.Service.Options.Sticky))
+	// Routers keep targeting the compose service, which is now the weighted
+	// old/new service, so they are written exactly as declared in labels.
+	for _, name := range httpRoutes.routerNames() {
+		cfg.HTTP.Routers[name] = httpRoutes.Routers[name]
 	}
+	mergeHTTPMiddlewares(cfg.HTTP, httpRoutes.Middlewares)
 
 	for _, tcp := range input.TCPRouters {
 		baseName := strings.TrimSpace(tcp.BackendBaseName)
@@ -121,4 +126,19 @@ func ApplyCanaryConfig(path string, input CanaryConfigInput) error {
 
 func canaryServiceName(service string, side string) string {
 	return service + "_" + side
+}
+
+// canaryWeightedSticky pins each client to the old or new side for the
+// whole canary when the service uses sticky sessions, so a session does not
+// bounce between versions. The cookie gets its own name so it does not clash
+// with the per-server cookie used inside each side.
+func canaryWeightedSticky(lb *types.Sticky) *types.Sticky {
+	if lb == nil || lb.Cookie == nil {
+		return nil
+	}
+	cookie := *lb.Cookie
+	if cookie.Name != "" {
+		cookie.Name += "_canary"
+	}
+	return &types.Sticky{Cookie: &cookie}
 }

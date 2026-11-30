@@ -66,6 +66,7 @@ type StickyCookie struct {
 
 type HTTPWeightedRoute struct {
 	Services []HTTPWeightedService `yaml:"services,omitempty"`
+	Sticky   *Sticky               `yaml:"sticky,omitempty"`
 }
 
 type HTTPWeightedService struct {

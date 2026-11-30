@@ -40,21 +40,18 @@ func (d *Deployer) switchTraffic(ctx context.Context, opt Options) error {
 	if err != nil {
 		return err
 	}
-	productionRule, port := productionRuleAndPort(labels, currentState.Service)
+	httpRoutes := traefik.ExtractHTTPRoutes(labels, currentState.Service)
 	tcpRoutes := traefik.ExtractTCPRoutes(labels)
 	d.warnTCPIncompatibleQAModes(tcpRoutes, currentState.QA)
-	hc := extractHealthCheck(labels, currentState.Service)
 
 	if err := traefik.ApplyBlueGreenConfig(opt.TraefikConfigFile, traefik.BlueGreenConfigInput{
-		Service:        currentState.Service,
-		Active:         targetColor,
-		ProductionRule: productionRule,
-		Port:           port,
-		BlueIDs:        currentState.Blue,
-		GreenIDs:       currentState.Green,
-		TCPRouters:     tcpRoutes,
-		QA:             currentState.QA,
-		HealthCheck:    hc,
+		Service:    currentState.Service,
+		Active:     targetColor,
+		HTTP:       httpRoutes,
+		BlueIDs:    currentState.Blue,
+		GreenIDs:   currentState.Green,
+		TCPRouters: tcpRoutes,
+		QA:         currentState.QA,
 	}); err != nil {
 		return err
 	}

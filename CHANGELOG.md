@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- Blue-green and canary now apply every HTTP label supported by rolling (case-insensitive): load balancer options (scheme, port, server weight, strategy, serversTransport, passHostHeader, responseForwarding, healthCheck, sticky cookie) on each side, and all routers targeting the service, under any name, with their entrypoints, middlewares, priority, ruleSyntax and TLS. HTTP middlewares from labels are written too.
+- Blue-green QA routers are created for each production router and inherit its entrypoints, middlewares, TLS and ruleSyntax. QA routers always outrank their production router, use v2 matcher names for `ruleSyntax=v2`, and are removed when a QA mode is dropped.
+- Fixed QA rules for production rules containing `||`: they could send production traffic to green.
+- Canary with sticky cookie labels keeps each client on the same version for the whole canary.
+
 ## 0.6.0
 
 Fork release (rustama1211) based on upstream 0.5.1.
